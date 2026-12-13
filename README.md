@@ -2,7 +2,7 @@
 
 TrackFlowAI is a modular, CPU-friendly Python and OpenCV computer vision system that monitors a conveyor belt and produces three live measurements:
 
-1. **Total object count** crossing a configurable virtual counting line (counted once per tracked ID with flicker hysteresis and reverse-crossing detection).
+1. **Total object count** crossing a configurable virtual counting line (a confirmed track must cross in the configured direction; it is committed after two downstream track positions or the hysteresis margin).
 2. **Individual object speeds** calculated from measured centroid displacement and real frame timestamps (with EMA smoothing and multi-frame occlusion handling).
 3. **Independent conveyor belt speed and state** (`moving`, `slowing`, `stopped`, or `unavailable`) estimated from surface texture using high-pass phase correlation—never by averaging object speeds.
 
@@ -58,11 +58,13 @@ pip install -e . --no-build-isolation
 ## Running TrackFlowAI
 
 ### 1. Interactive Web Dashboard (Streamlit)
-Launch the dark industrial web dashboard to upload MP4/AVI/MOV videos, preview/adjust Belt ROI and counting line geometry, calibrate physical units, monitor per-object & belt telemetry charts, play back the annotated H.264 MP4, and download the annotated MP4 + JSON report:
+Launch the dark industrial web dashboard to upload MP4/AVI/MOV videos, visually select the detection ROI, configure one of the four travel directions and its counting line, optionally draw an independent belt-speed ROI, and calibrate physical units. Counting diagnostics distinguish per-frame detections, active and unique track IDs, candidate crossings, confirmed counts, rejected candidates, and rejection reasons. The dashboard retains per-object and belt telemetry charts, annotated video playback, and MP4/JSON downloads:
 
 ```bash
 streamlit run dashboard.py
 ```
+
+The dashboard uses `streamlit-drawable-canvas` for the interactive ROI rectangles and requires Streamlit 1.53 or newer. **Balanced** is the default (800 px, conservative 7× stripe filter). **Quick** uses 640 px and a 5× filter; it runs faster but may change counts and belt-speed precision, so use Balanced for final measurements and compare any mode against manually reviewed footage. **Full detail** uses the source width and more CPU/memory.
 
 ### 2. Synthetic Multi-Scenario Demo (CLI)
 Generate the 19-second (570-frame) synthetic conveyor simulation and run calibrated monitoring:
@@ -113,7 +115,7 @@ Press `q` or `ESC` to exit the live display window.
 python -m pytest -v
 ```
 
-See [docs/testing.md](docs/testing.md) for the full 18-test validation matrix and measured synthetic benchmark results, [docs/architecture.md](docs/architecture.md) for algorithm design and perspective/classical-CV limitations, [docs/action_plan.md](docs/action_plan.md) for the engineering plan, and [docs/reflection.md](docs/reflection.md) for the personal reflection.
+See [docs/testing.md](docs/testing.md) for the automated validation matrix, synthetic ground-truth results, and CPU profile, [docs/architecture.md](docs/architecture.md) for algorithm design and perspective/classical-CV limitations, [docs/action_plan.md](docs/action_plan.md) for the engineering plan, and [docs/reflection.md](docs/reflection.md) for the personal reflection.
 
 ---
 
@@ -123,3 +125,4 @@ See [docs/testing.md](docs/testing.md) for the full 18-test validation matrix an
 - **Single-scale perspective assumption:** Calibration assumes a roughly top-down camera plane; oblique camera angles with strong foreshortening require a 4-point planar homography.
 - **Periodic texture aliasing:** Phase correlation can wrap around if single-frame belt displacement exceeds half the dominant stripe spacing (`P / 2`), though outlier gating flags extreme wrap-arounds.
 - **Synthetic vs. real camera scope:** Current end-to-end validation was performed on synthetic ground-truth video (`data/raw/conveyor_simulation.mp4`); real-camera tabletop testing should be run with lighting/ROI tuning for your physical setup.
+- **Long-gap identity changes:** Confirmed tracks coast through short detection dropouts, but distinct track IDs are not automatically merged after long occlusions; merging by proximity alone could incorrectly combine neighboring objects.

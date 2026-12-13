@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import atexit
 import hashlib
-import os
+import math
 import shutil
 import sys
 import tempfile
@@ -184,6 +184,113 @@ def _persist_uploaded_video(uploaded_file: Any) -> Path:
     st.session_state["upload_dir"] = tmp_dir
     st.session_state["upload_path"] = str(dest)
     return dest
+
+
+def _roi_ratio_from_canvas(
+    json_data: dict[str, Any] | None,
+    canvas_width: int,
+    canvas_height: int,
+    default_ratio: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
+    """Convert the most recently drawn canvas rectangle into normalized ROI bounds."""
+    if not json_data or canvas_width <= 0 or canvas_height <= 0:
+        return default_ratio
+
+    objects = json_data.get("objects", [])
+    for rectangle in reversed(objects):
+        if not isinstance(rectangle, dict) or rectangle.get("type") != "rect":
+            continue
+
+        width = abs(float(rectangle.get("width", 0.0)) * float(rectangle.get("scaleX", 1.0)))
+        height = abs(float(rectangle.get("height", 0.0)) * float(rectangle.get("scaleY", 1.0)))
+        left = float(rectangle.get("left", 0.0))
+        top = float(rectangle.get("top", 0.0))
+        origin_x = rectangle.get("originX", "left")
+        origin_y = rectangle.get("originY", "top")
+        if origin_x == "center":
+            left -= width / 2.0
+        elif origin_x == "right":
+            left -= width
+        if origin_y == "center":
+            top -= height / 2.0
+        elif origin_y == "bottom":
+            top -= height
+
+        angle = math.radians(float(rectangle.get("angle", 0.0)))
+        rotated_width = abs(width * math.cos(angle)) + abs(height * math.sin(angle))
+        rotated_height = abs(width * math.sin(angle)) + abs(height * math.cos(angle))
+        center_x = left + width / 2.0
+        center_y = top + height / 2.0
+        x1 = max(0.0, center_x - rotated_width / 2.0)
+        y1 = max(0.0, center_y - rotated_height / 2.0)
+        x2 = min(float(canvas_width), center_x + rotated_width / 2.0)
+        y2 = min(float(canvas_height), center_y + rotated_height / 2.0)
+        if x2 - x1 >= 24 and y2 - y1 >= 24:
+            return (
+                float(x1 / canvas_width),
+                float(y1 / canvas_height),
+                float(x2 / canvas_width),
+                float(y2 / canvas_height),
+            )
+    return default_ratio
+
+
+def _draw_roi_selector(
+    frame: np.ndarray,
+    *,
+    label: str,
+    key: str,
+    direction: str,
+    line_ratio: float,
+    default_ratio: tuple[float, float, float, float],
+    reference_ratio: tuple[float, float, float, float] | None = None,
+) -> tuple[float, float, float, float]:
+    """Render a frame-backed rectangle selector and return its normalized bounds."""
+    frame_height, frame_width = frame.shape[:2]
+    canvas_width = min(960, frame_width)
+    canvas_height = max(1, round(frame_height * canvas_width / frame_width))
+    preview_config = Config(
+        direction=direction,
+        line_ratio=line_ratio,
+        belt_ratio=reference_ratio or default_ratio,
+        belt_roi_ratio=default_ratio if reference_ratio is not None else None,
+    )
+    preview = render_roi_preview(frame, preview_config)
+    if canvas_width != frame_width or canvas_height != frame_height:
+        preview = cv2.resize(
+            preview,
+            (canvas_width, canvas_height),
+            interpolation=cv2.INTER_AREA,
+        )
+
+    from streamlit_drawable_canvas import st_canvas
+
+    encoded_ok, encoded_preview = cv2.imencode(
+        ".png",
+        cv2.cvtColor(preview, cv2.COLOR_BGR2RGB),
+    )
+    if not encoded_ok:
+        raise RuntimeError("Could not encode the video frame for ROI selection")
+
+    st.caption(f"Drag a rectangle on the frame to select the {label.lower()}.")
+    result = st_canvas(
+        fill_color="rgba(34, 211, 238, 0.16)",
+        stroke_color="#22D3EE",
+        stroke_width=2,
+        background_image=encoded_preview.tobytes(),
+        update_streamlit=True,
+        height=canvas_height,
+        width=canvas_width,
+        drawing_mode="rect",
+        return_image_data=False,
+        key=key,
+    )
+    return _roi_ratio_from_canvas(
+        result.json_data,
+        canvas_width,
+        canvas_height,
+        default_ratio,
+    )
 
 
 def _build_charts(result: AnalysisResult, scale: Scale | None) -> None:
@@ -392,59 +499,51 @@ def main() -> None:
             st.caption("Uncalibrated mode: all speeds reported strictly in px/s.")
 
         st.divider()
-        st.header("3. Analysis Configuration")
-        line_pct = st.slider(
-            "Counting line position (% width)",
-            min_value=10.0,
-            max_value=90.0,
-            value=81.25,
-            step=0.25,
-        )
-        direction = st.selectbox(
-            "Conveyor travel direction",
-            options=["left_to_right", "right_to_left"],
-            format_func=lambda d: "Left → Right" if d == "left_to_right" else "Right → Left",
-        )
-        roi_mode = st.selectbox(
-            "Belt region of interest (ROI)",
-            options=["Default Conveyor Band", "Full Frame", "Custom ROI (%)"],
-        )
-        if roi_mode == "Default Conveyor Band":
-            belt_ratio = Config.belt_ratio
-        elif roi_mode == "Full Frame":
-            belt_ratio = (0.0, 0.0, 1.0, 1.0)
-        else:
-            c1, c2 = st.columns(2)
-            left_pct = c1.slider("Left %", 0, 80, 5)
-            right_pct = c2.slider("Right %", 20, 100, 95)
-            top_pct = c1.slider("Top %", 0, 80, 27)
-            bottom_pct = c2.slider("Bottom %", 20, 100, 76)
-            if right_pct <= left_pct + 5 or bottom_pct <= top_pct + 5:
-                st.error("Custom ROI right/bottom must exceed left/top by at least 5%.")
-                belt_ratio = Config.belt_ratio
-            else:
-                belt_ratio = (left_pct / 100.0, top_pct / 100.0, right_pct / 100.0, bottom_pct / 100.0)
-
-        with st.expander("Detection Area Filter", expanded=False):
-            min_area = float(st.number_input("Min object area (px² at 800×450)", min_value=50, max_value=20000, value=350, step=50))
-            max_area = float(st.number_input("Max object area (px² at 800×450)", min_value=500, max_value=250000, value=45000, step=500))
+        with st.expander("Advanced Settings", expanded=False):
+            st.caption("Most videos work well with these defaults.")
+            min_area = float(
+                st.number_input(
+                    "Minimum object area (px² at 800×450)",
+                    min_value=50,
+                    max_value=20000,
+                    value=350,
+                    step=50,
+                )
+            )
+            max_area = float(
+                st.number_input(
+                    "Maximum object area (px² at 800×450)",
+                    min_value=500,
+                    max_value=250000,
+                    value=45000,
+                    step=500,
+                )
+            )
             if max_area <= min_area:
                 st.error("Max area must be greater than Min area.")
                 max_area = min_area + 500.0
 
-        st.divider()
-        st.header("4. Processing Controls")
-        max_width_choice = st.selectbox(
-            "Max processing width",
-            options=["Original", "960 px", "800 px", "640 px"],
-            index=0,
-            help="Downscale high-resolution (e.g., 1080p) uploads for faster CPU throughput.",
-        )
-        max_width = None if max_width_choice == "Original" else int(max_width_choice.split()[0])
-        show_mask = st.checkbox("Show foreground mask inset", value=True)
-        show_trails = st.checkbox("Show object motion trails", value=True)
-
-        start_clicked = st.button("▶ Start Analysis", type="primary", use_container_width=True)
+            processing_mode = st.selectbox(
+                "Processing mode",
+                options=["Balanced (800 px)", "Quick (640 px)", "Full detail (original)"],
+                index=0,
+                help=(
+                    "Balanced is the default. Quick is faster but can miss smaller objects; "
+                    "Full detail uses more CPU and memory."
+                ),
+            )
+            max_width = {
+                "Balanced (800 px)": 800,
+                "Quick (640 px)": 640,
+                "Full detail (original)": None,
+            }[processing_mode]
+            if processing_mode.startswith("Quick"):
+                st.caption(
+                    "Quick mode uses 640 px and a 5× stripe filter. It may miss small objects; "
+                    "counts and speed estimates may shift, so use Balanced for final measurements."
+                )
+            show_mask = st.checkbox("Show foreground mask inset", value=True)
+            show_trails = st.checkbox("Show object motion trails", value=True)
 
     # ---------------- RESOLVE ACTIVE VIDEO ----------------
     active_video_path: Path | None = None
@@ -473,11 +572,131 @@ def main() -> None:
         st.error(f"Uploaded video could not be read: {exc}")
         return
 
+    st.subheader("1. Select regions of interest")
+    st.caption(
+        "Draw one rectangle on the preview for object detection. The default conveyor band is used "
+        "until you draw a new selection."
+    )
+    video_key = hashlib.sha256(str(active_video_sig).encode("utf-8")).hexdigest()[:12]
+    direction_options = [
+        "left_to_right",
+        "right_to_left",
+        "top_to_bottom",
+        "bottom_to_top",
+    ]
+    direction_labels = {
+        "left_to_right": "Left → Right",
+        "right_to_left": "Right → Left",
+        "top_to_bottom": "Top → Bottom",
+        "bottom_to_top": "Bottom → Top",
+    }
+    direction_key = f"direction_{video_key}"
+    preview_direction = st.session_state.get(direction_key, "left_to_right")
+    if preview_direction not in direction_options:
+        preview_direction = "left_to_right"
+    initial_geometry = Config(direction=preview_direction).resolve(metadata.width, metadata.height)
+    initial_line_ratio = initial_geometry.counting_line_pos / (
+        metadata.height if initial_geometry.is_vertical else metadata.width
+    )
+    detection_roi_ratio = _draw_roi_selector(
+        first_frame,
+        label="object-detection ROI",
+        key=f"detection_roi_{video_key}",
+        direction=preview_direction,
+        line_ratio=initial_line_ratio,
+        default_ratio=Config.belt_ratio,
+    )
+
+    st.subheader("2. Configure direction and counting line")
+    direction = st.selectbox(
+        "Conveyor travel direction",
+        options=direction_options,
+        format_func=direction_labels.__getitem__,
+        index=direction_options.index(preview_direction),
+        key=direction_key,
+    )
+    separate_belt_speed_roi = st.checkbox(
+        "Use a separate belt-speed measurement ROI",
+        value=False,
+        key=f"separate_belt_roi_{video_key}",
+    )
+
+    roi_geometry = Config(
+        direction=direction,
+        belt_ratio=detection_roi_ratio,
+    ).resolve(metadata.width, metadata.height)
+    roi_start, roi_end = (
+        (roi_geometry.belt[1], roi_geometry.belt[3])
+        if roi_geometry.is_vertical
+        else (roi_geometry.belt[0], roi_geometry.belt[2])
+    )
+    line_start = (
+        roi_start
+        if direction in ("left_to_right", "top_to_bottom")
+        else roi_end
+    )
+    line_end = (
+        roi_end
+        if direction in ("left_to_right", "top_to_bottom")
+        else roi_start
+    )
+    axis_size = metadata.height if roi_geometry.is_vertical else metadata.width
+    default_line_fraction = (roi_geometry.counting_line_pos - line_start) / (line_end - line_start)
+    max_line_position_pct = min(
+        90,
+        int(
+            (roi_end - roi_start - 1 - roi_geometry.count_margin_px)
+            / (roi_end - roi_start)
+            * 100
+        ),
+    )
+    if max_line_position_pct < 10:
+        st.error(
+            "The selected detection ROI is too small to place a counting line with enough room "
+            "for the crossing-confirmation margin. Draw a larger ROI."
+        )
+        return
+    line_position_pct = st.slider(
+        "Counting line position along travel direction (%)",
+        min_value=10,
+        max_value=max_line_position_pct,
+        value=min(
+            max_line_position_pct,
+            max(10, int(round(default_line_fraction * 100))),
+        ),
+        help="0% is the upstream edge and 100% is the downstream edge of the selected detection ROI.",
+        key=f"count_line_position_{video_key}_{direction}",
+    )
+    line_ratio = (
+        line_start + (line_end - line_start) * line_position_pct / 100.0
+    ) / axis_size
+    st.caption(
+        f"Counting line is {line_position_pct}% of the way along the selected ROI in the {direction.replace('_', ' ')} direction."
+    )
+
+    belt_speed_roi_ratio = None
+    if separate_belt_speed_roi:
+        st.caption(
+            "Draw an independent rectangle for belt-speed measurement. "
+            "The detection ROI remains outlined for reference."
+        )
+        belt_speed_roi_ratio = _draw_roi_selector(
+            first_frame,
+            label="belt-speed ROI",
+            key=f"belt_speed_roi_{video_key}",
+            direction=direction,
+            line_ratio=line_ratio,
+            default_ratio=detection_roi_ratio,
+            reference_ratio=detection_roi_ratio,
+        )
+
     config = Config(
-        line_ratio=line_pct / 100.0,
-        belt_ratio=belt_ratio,
+        line_ratio=line_ratio,
+        belt_ratio=detection_roi_ratio,
+        belt_roi_ratio=belt_speed_roi_ratio,
         min_area=min_area,
         max_area=max_area,
+        stripe_median_kernel=5 if processing_mode.startswith("Quick") else 7,
         direction=direction,
         reference_px=ref_px,
         reference_cm=ref_cm,
@@ -485,6 +704,8 @@ def main() -> None:
         show_mask_inset=show_mask,
         show_trails=show_trails,
     )
+    st.subheader("3. Run analysis")
+    start_clicked = st.button("▶ Run Analysis", type="primary", use_container_width=True)
 
     # ---------------- METADATA & PREVIEW ----------------
     st.subheader("Input Video & Configuration Preview")
@@ -498,21 +719,15 @@ def main() -> None:
     with m4:
         _render_metric_card("Resolution", f"{metadata.width} × {metadata.height}")
 
-    prev_col1, prev_col2 = st.columns(2)
-    with prev_col1:
-        st.caption("Original Video")
+    with st.expander("View original video", expanded=False):
         st.video(str(active_video_path))
-    with prev_col2:
-        st.caption("Configured Belt ROI & Counting Line Preview (Frame 0)")
-        preview_bgr = render_roi_preview(first_frame, config)
-        preview_rgb = cv2.cvtColor(preview_bgr, cv2.COLOR_BGR2RGB)
-        st.image(preview_rgb, use_container_width=True)
 
     # ---------------- RUN ANALYSIS ----------------
     run_sig = (
         active_video_sig,
-        round(config.line_ratio, 4),
+        None if config.line_ratio is None else round(config.line_ratio, 4),
         config.belt_ratio,
+        config.belt_roi_ratio,
         config.direction,
         config.min_area,
         config.max_area,
@@ -554,9 +769,10 @@ def main() -> None:
                         text=f"Processing frame {frame_num}/{denom} ({frac * 100:.0f}%)",
                     )
                     status_slot.caption(
-                        f"Live telemetry — Count: {rep.total_count} | "
-                        f"Belt: {belt_txt} [{rep.belt.status.upper()}] | "
-                        f"Proc FPS: {rep.processing_fps:.1f}"
+                        f"Live — Count: {rep.total_count} | Active tracks: {rep.active_track_count} | "
+                        f"Detections: {len(rep.detections)} | Pending: {rep.pending_crossings} | "
+                        f"Rejected: {rep.rejected_crossings} | Belt: {belt_txt} | "
+                        f"CV FPS: {rep.processing_fps:.1f}"
                     )
 
             try:
@@ -587,8 +803,16 @@ def main() -> None:
     if result is None:
         return
 
+    if result.summary.total_count == 0 and result.summary.unique_tracks_seen > 0:
+        st.warning(
+            "Tracks were detected, but none completed a confirmed forward crossing. "
+            "Check the travel direction and counting-line position in the ROI preview; "
+            "a count needs a confirmed track and either two downstream track positions or enough movement "
+            "to clear the hysteresis margin."
+        )
+
     if st.session_state.get("analysis_sig") != run_sig:
-        st.warning("Configuration or video changed since the last run. Click **Start Analysis** to update results.")
+        st.warning("Configuration or video changed since the last run. Click **Run Analysis** to update results.")
 
     st.divider()
     st.header("Monitoring Telemetry & Results")
@@ -636,17 +860,57 @@ def main() -> None:
     # Row 2 KPI cards
     p1, p2, p3, p4 = st.columns(4)
     with p1:
-        _render_metric_card("Processing FPS", f"{result.summary.avg_processing_fps:.1f} FPS")
+        _render_metric_card(
+            "CV Pipeline FPS",
+            f"{result.summary.avg_processing_fps:.1f} FPS",
+            "Excludes video decode and export",
+        )
     with p2:
         _render_metric_card("Video Duration", f"{result.metadata.duration_sec:.2f} s", f"{result.summary.frames_processed} frames processed")
     with p3:
-        _render_metric_card("Processing Duration", f"{result.processing_duration_sec:.2f} s", f"Codec: {result.codec_used}")
+        end_to_end_fps = (
+            result.summary.frames_processed / result.processing_duration_sec
+            if result.processing_duration_sec > 0
+            else 0.0
+        )
+        _render_metric_card(
+            "End-to-End Analysis",
+            f"{end_to_end_fps:.1f} FPS",
+            f"{result.processing_duration_sec:.2f} s including decode/export",
+        )
     with p4:
         _render_metric_card(
             "Tracking Statistics",
             f"{result.summary.unique_tracks_seen} tracks",
             f"Counted: {sum(1 for o in result.objects if o.counted)} | Uncounted: {sum(1 for o in result.objects if not o.counted)}",
         )
+
+    with st.expander("Counting diagnostics", expanded=False):
+        st.caption(
+            "Detections are per-frame regions, not unique objects. A track ID is counted only after "
+            "a confirmed forward crossing; track positions may include short Kalman-coasted gaps. "
+            "Tracks that never cross are not counts."
+        )
+        d1, d2, d3, d4 = st.columns(4)
+        d1.metric("Detection instances", result.summary.total_detections)
+        d2.metric(
+            "Active tracks (end / peak)",
+            f"{result.summary.active_tracks} / {result.summary.peak_active_tracks}",
+        )
+        d3.metric(
+            "Crossings (candidate / confirmed)",
+            f"{result.summary.candidate_crossings} / {result.summary.total_count}",
+        )
+        d4.metric(
+            "Rejected / pending crossings",
+            f"{result.summary.rejected_crossings} / {result.summary.pending_crossings}",
+        )
+        st.caption(
+            f"Track IDs with no observed forward crossing: {result.summary.tracks_without_crossing}."
+        )
+        if result.summary.crossing_rejection_reasons:
+            st.write("Rejected candidate reasons")
+            st.json(result.summary.crossing_rejection_reasons)
 
     # Charts
     _build_charts(result, result_scale)

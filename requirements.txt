@@ -1,6 +1,7 @@
 opencv-python>=4.8.0
 numpy>=1.24.0
-streamlit>=1.38.0
+streamlit>=1.53.0
+streamlit-drawable-canvas>=0.13.0
 pandas>=2.0.0
 altair>=5.0.0
 pytest>=8.0.0

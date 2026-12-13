@@ -74,7 +74,7 @@ def render_roi_preview(frame: np.ndarray, config: Config) -> np.ndarray:
     bx1, by1, bx2, by2 = geom.belt
     cv2.rectangle(work, (bx1, by1), (bx2, by2), (45, 190, 220), 2)
     roi_text = (
-        f"Belt ROI ({bx1},{by1})-({bx2},{by2})"
+        f"Detection + belt-speed ROI ({bx1},{by1})-({bx2},{by2})"
         if geom.belt_roi == geom.belt
         else f"Detection ROI ({bx1},{by1})-({bx2},{by2})"
     )
@@ -94,7 +94,7 @@ def render_roi_preview(frame: np.ndarray, config: Config) -> np.ndarray:
         cv2.rectangle(work, (rx1, ry1), (rx2, ry2), (110, 235, 160), 2)
         cv2.putText(
             work,
-            f"Belt Patch ({rx1},{ry1})-({rx2},{ry2})",
+            f"Belt-speed ROI ({rx1},{ry1})-({rx2},{ry2})",
             (rx1 + 6, max(ry1 - 6, 18)),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.46,
@@ -278,6 +278,9 @@ def run_video_analysis(
                         ),
                         "active_tracks": sum(1 for t in report.tracks if t.confirmed),
                         "detections": len(report.detections),
+                        "candidate_crossings": report.candidate_crossings,
+                        "rejected_crossings": report.rejected_crossings,
+                        "pending_crossings": report.pending_crossings,
                         "processing_fps": round(report.processing_fps, 2),
                     }
                 )
@@ -335,6 +338,13 @@ def run_video_analysis(
         if operational_statuses
         else last_belt_status
     )
+    line_ratio = None
+    if pipeline.geometry is not None:
+        line_ratio = round(
+            pipeline.geometry.counting_line_pos
+            / (pipeline.geometry.height if pipeline.geometry.is_vertical else pipeline.geometry.width),
+            4,
+        )
 
     report_dict: dict[str, Any] = {
         "video_metadata": asdict(metadata),
@@ -344,14 +354,24 @@ def run_video_analysis(
             "unit": "m/s" if resolved_scale is not None else "px/s",
         },
         "configuration": {
-            "line_ratio": round(config.line_ratio, 4),
+            "line_ratio": line_ratio,
+            "counting_line_axis": (
+                "vertical" if pipeline.geometry is not None and pipeline.geometry.is_vertical else "horizontal"
+            ),
+            "counting_line_position": (
+                None if pipeline.geometry is None else pipeline.geometry.counting_line_pos
+            ),
             "counting_line_x": None if pipeline.geometry is None else pipeline.geometry.counting_line_x,
             "counting_line_y": None if pipeline.geometry is None else pipeline.geometry.counting_line_y,
+            "detection_roi_bounds": None if pipeline.geometry is None else list(pipeline.geometry.belt),
+            "belt_speed_roi_bounds": None if pipeline.geometry is None else list(pipeline.geometry.belt_roi),
+            # Keep legacy keys available for reports produced by older dashboards.
             "belt_bounds": None if pipeline.geometry is None else list(pipeline.geometry.belt),
             "belt_roi_bounds": None if pipeline.geometry is None else list(pipeline.geometry.belt_roi),
             "direction": config.direction,
             "min_area": config.min_area,
             "max_area": config.max_area,
+            "stripe_median_kernel": config.stripe_median_kernel,
             "max_width": config.max_width,
         },
         "summary": {
@@ -359,6 +379,16 @@ def run_video_analysis(
             "total_unique_objects_counted": summary.total_count,
             "reverse_events": summary.reverse_events,
             "unique_tracks_seen": summary.unique_tracks_seen,
+            "total_detections": summary.total_detections,
+            "unique_track_ids_seen": summary.unique_track_ids_seen,
+            "active_tracks": summary.active_tracks,
+            "peak_active_tracks": summary.peak_active_tracks,
+            "candidate_crossings": summary.candidate_crossings,
+            "confirmed_crossings": summary.total_count,
+            "rejected_crossings": summary.rejected_crossings,
+            "pending_crossings": summary.pending_crossings,
+            "tracks_without_crossing": summary.tracks_without_crossing,
+            "crossing_rejection_reasons": summary.crossing_rejection_reasons,
             "avg_object_speed_px_s": (
                 None if avg_object_speed_px_s is None else round(avg_object_speed_px_s, 2)
             ),

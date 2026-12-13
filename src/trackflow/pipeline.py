@@ -31,6 +31,10 @@ class FrameReport:
     belt: BeltReading
     processing_fps: float
     frame_size: tuple[int, int]
+    active_track_count: int = 0
+    candidate_crossings: int = 0
+    rejected_crossings: int = 0
+    pending_crossings: int = 0
 
 
 @dataclass
@@ -45,6 +49,15 @@ class MonitorSummary:
     avg_belt_speed_px_s: float | None
     belt_status_counts: dict[str, int] = field(default_factory=dict)
     pixels_per_meter: float | None = None
+    total_detections: int = 0
+    unique_track_ids_seen: int = 0
+    active_tracks: int = 0
+    peak_active_tracks: int = 0
+    candidate_crossings: int = 0
+    rejected_crossings: int = 0
+    pending_crossings: int = 0
+    tracks_without_crossing: int = 0
+    crossing_rejection_reasons: dict[str, int] = field(default_factory=dict)
 
 
 def resolve_scale(config: Config) -> Scale | None:
@@ -73,6 +86,9 @@ class MonitorPipeline:
         self._total_proc_sec = 0.0
         self._ema_proc_fps = 0.0
         self._seen_track_ids: set[int] = set()
+        self._active_track_ids: set[int] = set()
+        self._total_detections = 0
+        self._peak_active_tracks = 0
         self._belt_speeds: list[float] = []
         self._belt_status_counts: dict[str, int] = {}
 
@@ -95,15 +111,22 @@ class MonitorPipeline:
         assert self.belt_estimator is not None
 
         det_result = detect_objects(image, self.geometry)
+        self._total_detections += len(det_result.detections)
         tracks = self.tracker.update(
             det_result.detections,
             timestamp,
             (width, height),
             roi_bounds=self.geometry.belt,
         )
+        current_track_ids = {track.object_id for track in tracks}
+        for object_id in self._active_track_ids - current_track_ids:
+            self.counter.reject_pending(object_id, "track_lost_before_confirmation")
+        self._active_track_ids = current_track_ids
 
         counted_now: list[int] = []
         is_vert = self.geometry.is_vertical
+        active_track_count = sum(track.confirmed for track in tracks)
+        self._peak_active_tracks = max(self._peak_active_tracks, active_track_count)
         for track in tracks:
             if track.confirmed:
                 self._seen_track_ids.add(track.object_id)
@@ -121,7 +144,11 @@ class MonitorPipeline:
         if self.geometry.belt_roi != self.geometry.belt:
             belt_fg = det_result.mask.copy()
             rx1, ry1, rx2, ry2 = self.geometry.belt_roi
-            belt_fg[ry1:ry2, rx1:rx2] = compute_roi_foreground_mask(image, self.geometry.belt_roi)
+            belt_fg[ry1:ry2, rx1:rx2] = compute_roi_foreground_mask(
+                image,
+                self.geometry.belt_roi,
+                median_kernel=self.geometry.stripe_median_kernel,
+            )
 
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
         belt_reading = self.belt_estimator.update(
@@ -153,6 +180,10 @@ class MonitorPipeline:
             belt=belt_reading,
             processing_fps=self._ema_proc_fps,
             frame_size=(width, height),
+            active_track_count=active_track_count,
+            candidate_crossings=self.counter.candidate_crossings,
+            rejected_crossings=self.counter.rejected_crossings,
+            pending_crossings=self.counter.pending_crossings,
         )
         self._frame_index += 1
         return image, report
@@ -169,6 +200,31 @@ class MonitorPipeline:
             avg_belt_speed_px_s=avg_belt,
             belt_status_counts=dict(self._belt_status_counts),
             pixels_per_meter=None if self.scale is None else self.scale.pixels_per_meter,
+            total_detections=self._total_detections,
+            unique_track_ids_seen=(
+                self.counter.unique_track_ids_seen if self.counter is not None else 0
+            ),
+            active_tracks=(
+                sum(track.confirmed for track in self.tracker.tracks)
+                if self.tracker is not None
+                else 0
+            ),
+            peak_active_tracks=self._peak_active_tracks,
+            candidate_crossings=(
+                self.counter.candidate_crossings if self.counter is not None else 0
+            ),
+            rejected_crossings=(
+                self.counter.rejected_crossings if self.counter is not None else 0
+            ),
+            pending_crossings=(
+                self.counter.pending_crossings if self.counter is not None else 0
+            ),
+            tracks_without_crossing=(
+                self.counter.tracks_without_crossing if self.counter is not None else 0
+            ),
+            crossing_rejection_reasons=(
+                dict(self.counter.rejection_reasons) if self.counter is not None else {}
+            ),
         )
 
     def _init_components(self, width: int, height: int) -> None:

@@ -43,7 +43,11 @@ class DashboardRenderer:
         if config.show_belt_roi:
             dx1, dy1, dx2, dy2 = geometry.belt
             cv2.rectangle(canvas, (dx1, dy1), (dx2, dy2), (120, 165, 180), 1)
-            roi_label = "Belt ROI" if geometry.belt_roi == geometry.belt else "Detection ROI"
+            roi_label = (
+                "Detection / belt-speed ROI"
+                if geometry.belt_roi == geometry.belt
+                else "Detection ROI"
+            )
             cv2.putText(
                 canvas,
                 roi_label,
@@ -59,7 +63,7 @@ class DashboardRenderer:
                 cv2.rectangle(canvas, (rx1, ry1), (rx2, ry2), (130, 220, 180), 1)
                 cv2.putText(
                     canvas,
-                    "Belt Patch",
+                    "Belt-speed ROI",
                     (rx1 + 4, max(ry1 + 13, 16)),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.38,

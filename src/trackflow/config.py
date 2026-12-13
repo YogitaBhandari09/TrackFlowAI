@@ -23,6 +23,7 @@ class Geometry:
     static: tuple[int, int, int, int]
     min_area: float
     max_area: float
+    stripe_median_kernel: int
     match_gate_px: float
     count_margin_px: float
     stop_shift_px: float
@@ -43,7 +44,7 @@ class Geometry:
 class Config:
     """User settings. Absolute pixel overrides win over the default ratios."""
 
-    line_ratio: float = 650 / 800
+    line_ratio: float | None = None
     belt_ratio: tuple[float, float, float, float] = (40 / 800, 120 / 450, 760 / 800, 340 / 450)
     belt_roi_ratio: tuple[float, float, float, float] | None = None
     static_ratio: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 100 / 450)
@@ -59,6 +60,7 @@ class Config:
     reference_height: int = 450
     min_area: float = 350.0
     max_area: float = 45000.0
+    stripe_median_kernel: int = 7
     match_gate_px: float = 80.0
     max_missed_frames: int = 12
     min_track_hits: int = 2
@@ -86,6 +88,10 @@ class Config:
             )
         if self.min_area <= 0 or self.max_area <= self.min_area:
             raise ValueError("object area limits must satisfy 0 < min_area < max_area")
+        if self.stripe_median_kernel not in (5, 7):
+            raise ValueError("stripe_median_kernel must be 5 or 7")
+        if self.line_ratio is not None and not 0.0 < self.line_ratio < 1.0:
+            raise ValueError("line_ratio must be between 0 and 1")
         if self.pixels_per_meter is not None and self.pixels_per_meter <= 0:
             raise ValueError("pixels_per_meter must be positive")
         if (self.reference_px is None) != (self.reference_cm is None):
@@ -110,20 +116,10 @@ class Config:
         if width < 32 or height < 32:
             raise ValueError(f"frame is too small: {width}x{height}")
 
+        is_vert = self.direction in ("top_to_bottom", "bottom_to_top")
         scale_x = width / self.reference_width
         scale_y = height / self.reference_height
-        is_vert = self.direction in ("top_to_bottom", "bottom_to_top")
         axis_scale = scale_y if is_vert else scale_x
-
-        line_x = self.counting_line_x
-        if line_x is None:
-            line_x = int(round((0.5 if is_vert else self.line_ratio) * width))
-        line_x = int(min(max(line_x, 1), width - 2))
-
-        line_y = self.counting_line_y
-        if line_y is None:
-            line_y = int(round((self.line_ratio if is_vert else 0.5) * height))
-        line_y = int(min(max(line_y, 1), height - 2))
 
         belt = self.belt_bounds
         if belt is None:
@@ -142,6 +138,50 @@ class Config:
         if static is None:
             static = _scale_rect(self.static_ratio, width, height)
 
+        if is_vert:
+            line_x = int(round(self.counting_line_x if self.counting_line_x is not None else width / 2))
+            if self.counting_line_y is not None:
+                line_y = int(self.counting_line_y)
+            elif self.line_ratio is not None:
+                line_y = int(round(self.line_ratio * height))
+            else:
+                position = 0.75 if self.direction == "top_to_bottom" else 0.25
+                line_y = int(round(clamped_belt[1] + position * (clamped_belt[3] - clamped_belt[1])))
+        else:
+            if self.counting_line_x is not None:
+                line_x = int(self.counting_line_x)
+            elif self.line_ratio is not None:
+                line_x = int(round(self.line_ratio * width))
+            else:
+                default_position = (650 / 800 - 40 / 800) / (760 / 800 - 40 / 800)
+                position = (
+                    default_position
+                    if self.direction == "left_to_right"
+                    else 1.0 - default_position
+                )
+                line_x = int(round(clamped_belt[0] + position * (clamped_belt[2] - clamped_belt[0])))
+            line_y = int(round(self.counting_line_y if self.counting_line_y is not None else height / 2))
+
+        line_x = int(min(max(line_x, 1), width - 2))
+        line_y = int(min(max(line_y, 1), height - 2))
+        line_position = line_y if is_vert else line_x
+        roi_start, roi_end = (
+            (clamped_belt[1], clamped_belt[3])
+            if is_vert
+            else (clamped_belt[0], clamped_belt[2])
+        )
+        if not roi_start <= line_position < roi_end:
+            axis = "height" if is_vert else "width"
+            raise ValueError(f"counting line must be inside the detection ROI along the frame {axis}")
+        downstream_room = (
+            roi_end - 1 - line_position
+            if self.direction in ("left_to_right", "top_to_bottom")
+            else line_position - roi_start
+        )
+        count_margin_px = self.count_margin_px * axis_scale
+        if downstream_room < count_margin_px:
+            raise ValueError("counting line must leave room for the count margin before the detection ROI ends")
+
         return Geometry(
             width=width,
             height=height,
@@ -152,8 +192,9 @@ class Config:
             static=_clamp_rect(static, width, height, "static reference"),
             min_area=self.min_area * scale_x * scale_y,
             max_area=self.max_area * scale_x * scale_y,
+            stripe_median_kernel=self.stripe_median_kernel,
             match_gate_px=self.match_gate_px * 0.5 * (scale_x + scale_y),
-            count_margin_px=self.count_margin_px * axis_scale,
+            count_margin_px=count_margin_px,
             stop_shift_px=self.stop_shift_px * axis_scale,
             direction=self.direction,
         )

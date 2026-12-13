@@ -63,7 +63,11 @@ def detect_objects(frame: np.ndarray, geometry: Geometry) -> DetectionResult:
         raise ValueError("frame size does not match the resolved geometry")
 
     x1, y1, x2, y2 = geometry.belt
-    roi_mask = compute_roi_foreground_mask(image, (x1, y1, x2, y2))
+    roi_mask = compute_roi_foreground_mask(
+        image,
+        (x1, y1, x2, y2),
+        median_kernel=geometry.stripe_median_kernel,
+    )
 
     mask = np.zeros((geometry.height, geometry.width), dtype=np.uint8)
     mask[y1:y2, x1:x2] = roi_mask
@@ -88,11 +92,12 @@ def detect_objects(frame: np.ndarray, geometry: Geometry) -> DetectionResult:
 def compute_roi_foreground_mask(
     frame: np.ndarray,
     rect: tuple[int, int, int, int],
+    median_kernel: int = STRIPE_MEDIAN_KERNEL,
 ) -> np.ndarray:
     """Segment foreground pixels inside `rect` for both neutral and colored belts."""
     x1, y1, x2, y2 = rect
     roi_bgr = frame[y1:y2, x1:x2]
-    smooth_bgr = cv2.medianBlur(roi_bgr, STRIPE_MEDIAN_KERNEL)
+    smooth_bgr = cv2.medianBlur(roi_bgr, median_kernel)
     hsv_sm = cv2.cvtColor(smooth_bgr, cv2.COLOR_BGR2HSV)
     s_sm, v_sm = hsv_sm[:, :, 1], hsv_sm[:, :, 2]
     cand = v_sm >= VALUE_MIN
@@ -106,8 +111,8 @@ def compute_roi_foreground_mask(
             np.array([0, SATURATION_MIN, VALUE_MIN], dtype=np.uint8),
             np.array([179, 255, 255], dtype=np.uint8),
         )
-        gray_roi = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
-        l_src = cv2.medianBlur(gray_roi, STRIPE_MEDIAN_KERNEL)
+        # Reuse the smoothed image's luminance rather than filtering the full ROI twice.
+        l_src = cv2.cvtColor(smooth_bgr, cv2.COLOR_BGR2GRAY)
         contrast_thresh = CONTRAST_THRESHOLD
     else:
         # Colored-belt path: measure LAB chromaticity distance from ROI background mode.
