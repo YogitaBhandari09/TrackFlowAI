@@ -4,13 +4,23 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "trackflow-ai"
-version = "0.1.0"
-description = "Conveyor video generation and tracking utilities"
+version = "0.2.0"
+description = "Real-time conveyor belt object detection, tracking, counting, and speed monitoring"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",
     "opencv-python>=4.8",
+]
+
+[project.optional-dependencies]
+dashboard = [
+    "streamlit>=1.38",
+    "pandas>=2.0",
+    "altair>=5.0",
+]
+dev = [
+    "pytest>=8.0",
 ]
 
 [project.scripts]
@@ -21,3 +31,7 @@ package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

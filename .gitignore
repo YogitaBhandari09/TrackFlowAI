@@ -16,3 +16,5 @@ data/processed/*
 !data/processed/.gitkeep
 outputs/*
 !outputs/.gitkeep
+
+src/trackflow_ai.egg-info/
